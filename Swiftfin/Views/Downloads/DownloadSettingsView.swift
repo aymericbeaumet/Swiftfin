@@ -74,17 +74,8 @@ struct DownloadSettingsView: View {
         .onAppear {
             downloadManager.refreshDiskUsage(scanFilesystem: true)
         }
-        .confirmationDialog(
-            L10n.deleteAllDownloads,
-            isPresented: $isPresentingDeleteAllConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button(L10n.deleteAllDownloads, role: .destructive) {
-                downloadManager.deleteAllDownloads()
-            }
-            Button(L10n.cancel, role: .cancel) {}
-        } message: {
-            Text(L10n.deleteAllDownloadsConfirmation)
+        .deleteAllDownloadsDialog(isPresented: $isPresentingDeleteAllConfirmation) {
+            downloadManager.deleteAllDownloads()
         }
     }
 

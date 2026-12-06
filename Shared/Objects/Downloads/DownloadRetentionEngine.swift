@@ -48,85 +48,112 @@ enum DownloadRetentionEngine {
         now: Date = .now
     ) -> [PurgeDecision] {
         let rulesByID = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
-        var decisions: [PurgeDecision] = []
-        var purgedIDs = Set<String>()
-
         let completedMedia = records.filter(\.isCompletedMedia)
 
-        // 1. Age-based expiration (e.g. 90 days after download completion).
-        for record in completedMedia where !record.isPinned {
+        var decisions = expiredAgeDecisions(
+            in: completedMedia,
+            rulesByID: rulesByID,
+            settings: settings,
+            now: now
+        )
+        var purgedIDs = Set(decisions.map(\.recordID))
+
+        let watched = watchedPurgeDecisions(
+            in: completedMedia,
+            excluding: purgedIDs,
+            rulesByID: rulesByID,
+            settings: settings,
+            now: now
+        )
+        decisions.append(contentsOf: watched)
+        purgedIDs.formUnion(watched.map(\.recordID))
+
+        let reclaimedSoFar = decisions.reduce(Int64(0)) { $0 + $1.reclaimedBytes }
+        let evicted = storageEvictionDecisions(
+            in: completedMedia.filter { !purgedIDs.contains($0.id) },
+            settings: settings,
+            projectedAvailableBytes: availableDiskBytes + reclaimedSoFar
+        )
+        decisions.append(contentsOf: evicted)
+        purgedIDs.formUnion(evicted.map(\.recordID))
+
+        decisions.append(contentsOf: orphanedContainerDecisions(in: records, purgedIDs: purgedIDs))
+        return decisions
+    }
+
+    private static func expiredAgeDecisions(
+        in completedMedia: [DownloadRecord],
+        rulesByID: [UUID: AutoDownloadRule],
+        settings: DownloadRetentionSettings,
+        now: Date
+    ) -> [PurgeDecision] {
+        completedMedia.compactMap { record in
+            guard !record.isPinned else { return nil }
+
             let rule = record.origin.ruleID.flatMap { rulesByID[$0] }
             guard let expiry = record.expirationDate(
                 ruleRetentionDays: rule?.retentionDays,
                 globalDefaultDays: settings.defaultRetentionDays,
                 applyToManualDownloads: settings.applyAgeExpiryToManualDownloads
-            ) else {
-                continue
+            ), now >= expiry else {
+                return nil
             }
 
-            if now >= expiry {
-                let effectiveDays = record.customRetentionDays
-                    ?? rule?.retentionDays
-                    ?? settings.defaultRetentionDays
-                    ?? 0
-                decisions.append(
-                    PurgeDecision(
-                        recordID: record.id,
-                        reason: .expiredAge(days: effectiveDays),
-                        reclaimedBytes: record.actualFileSize
-                    )
-                )
-                purgedIDs.insert(record.id)
-            }
+            let effectiveDays = record.customRetentionDays
+                ?? rule?.retentionDays
+                ?? settings.defaultRetentionDays
+                ?? 0
+            return PurgeDecision(
+                recordID: record.id,
+                reason: .expiredAge(days: effectiveDays),
+                reclaimedBytes: record.actualFileSize
+            )
         }
+    }
 
-        // 2. Watched auto-purge.
-        for record in completedMedia where !record.isPinned && !purgedIDs.contains(record.id) {
+    private static func watchedPurgeDecisions(
+        in completedMedia: [DownloadRecord],
+        excluding purgedIDs: Set<String>,
+        rulesByID: [UUID: AutoDownloadRule],
+        settings: DownloadRetentionSettings,
+        now: Date
+    ) -> [PurgeDecision] {
+        completedMedia.compactMap { record in
+            guard !record.isPinned, !purgedIDs.contains(record.id) else { return nil }
+
             let rule = record.origin.ruleID.flatMap { rulesByID[$0] }
             let policy = rule?.watchedPurgeOverride ?? settings.watchedPurgePolicy
             guard let graceInterval = policy.graceInterval,
                   let watchedAt = record.watchedAt,
-                  record.item.userData?.isPlayed == true
+                  record.item.userData?.isPlayed == true,
+                  now.timeIntervalSince(watchedAt) >= graceInterval
             else {
-                continue
+                return nil
             }
 
-            if now.timeIntervalSince(watchedAt) >= graceInterval {
-                decisions.append(
-                    PurgeDecision(
-                        recordID: record.id,
-                        reason: .watched,
-                        reclaimedBytes: record.actualFileSize
-                    )
-                )
-                purgedIDs.insert(record.id)
-            }
+            return PurgeDecision(
+                recordID: record.id,
+                reason: .watched,
+                reclaimedBytes: record.actualFileSize
+            )
         }
+    }
 
-        // 3. Storage quota & low-disk LRU eviction (prefer auto-rule downloads before manual downloads, never evict pinned).
-        let remainingAfterPolicy = completedMedia.filter { !purgedIDs.contains($0.id) }
-        let reclaimedSoFar = decisions.reduce(Int64(0)) { $0 + $1.reclaimedBytes }
-        var currentTotalBytes = remainingAfterPolicy.reduce(Int64(0)) { $0 + $1.actualFileSize }
-        var projectedAvailableBytes = availableDiskBytes + reclaimedSoFar
-
-        let evictable = remainingAfterPolicy
+    private static func storageEvictionDecisions(
+        in remainingMedia: [DownloadRecord],
+        settings: DownloadRetentionSettings,
+        projectedAvailableBytes: Int64
+    ) -> [PurgeDecision] {
+        var currentTotalBytes = remainingMedia.reduce(Int64(0)) { $0 + $1.actualFileSize }
+        var available = projectedAvailableBytes
+        let evictable = remainingMedia
             .filter { !$0.isPinned }
-            .sorted { lhs, rhs in
-                // Auto-downloaded items are evicted before manual downloads.
-                if lhs.origin.isAutoRule != rhs.origin.isAutoRule {
-                    return lhs.origin.isAutoRule
-                }
+            .sorted(by: isEvictedEarlier)
 
-                // Least recently played / oldest completed first.
-                let lhsDate = lhs.lastPlayedAt ?? lhs.completedAt ?? lhs.createdAt
-                let rhsDate = rhs.lastPlayedAt ?? rhs.completedAt ?? rhs.createdAt
-                return lhsDate < rhsDate
-            }
-
+        var decisions: [PurgeDecision] = []
         for record in evictable {
             let overQuota = settings.maxStorageBytes.map { currentTotalBytes > $0 } ?? false
-            let lowDisk = projectedAvailableBytes < settings.minimumFreeSpaceBytes
-
+            let lowDisk = available < settings.minimumFreeSpaceBytes
             guard overQuota || lowDisk else { break }
 
             decisions.append(
@@ -136,53 +163,59 @@ enum DownloadRetentionEngine {
                     reclaimedBytes: record.actualFileSize
                 )
             )
-            purgedIDs.insert(record.id)
             currentTotalBytes = max(0, currentTotalBytes - record.actualFileSize)
-            projectedAvailableBytes += record.actualFileSize
+            available += record.actualFileSize
+        }
+        return decisions
+    }
+
+    private static func isEvictedEarlier(_ lhs: DownloadRecord, _ rhs: DownloadRecord) -> Bool {
+        if lhs.origin.isAutoRule != rhs.origin.isAutoRule {
+            return lhs.origin.isAutoRule
+        }
+        let lhsDate = lhs.lastPlayedAt ?? lhs.completedAt ?? lhs.createdAt
+        let rhsDate = rhs.lastPlayedAt ?? rhs.completedAt ?? rhs.createdAt
+        return lhsDate < rhsDate
+    }
+
+    private static func orphanedContainerDecisions(
+        in records: [DownloadRecord],
+        purgedIDs: Set<String>
+    ) -> [PurgeDecision] {
+        var referenced = Set<String>()
+        for media in records where media.isMedia && !purgedIDs.contains(media.id) {
+            referenced.formUnion(parentLinks(of: media))
         }
 
-        // 4. Orphaned container metadata records (Series, Season, BoxSet, Playlist with zero remaining media descendants).
-        let survivingMedia = records.filter { $0.isMedia && !purgedIDs.contains($0.id) }
-        var referencedContainerIDs = Set<String>()
-        for media in survivingMedia {
-            referencedContainerIDs.formUnion(media.parentIDs)
-            if let seriesID = media.item.seriesID {
-                referencedContainerIDs.insert(seriesID)
-            }
-            if let seasonID = media.item.seasonID {
-                referencedContainerIDs.insert(seasonID)
-            }
-        }
-
-        // Propagate container-to-container parent links (e.g., Season -> Series).
         let containersByID = Dictionary(uniqueKeysWithValues: records.filter { !$0.isMedia }.map { ($0.id, $0) })
-        var expanded = true
-        while expanded {
-            expanded = false
-            for id in Array(referencedContainerIDs) {
-                if let container = containersByID[id] {
-                    for parentID in container.parentIDs where !referencedContainerIDs.contains(parentID) {
-                        referencedContainerIDs.insert(parentID)
-                        expanded = true
-                    }
-                    if let seriesID = container.item.seriesID, !referencedContainerIDs.contains(seriesID) {
-                        referencedContainerIDs.insert(seriesID)
-                        expanded = true
-                    }
-                }
+        var frontier = Array(referenced)
+        while let id = frontier.popLast() {
+            guard let container = containersByID[id] else { continue }
+
+            for parentID in parentLinks(of: container) where referenced.insert(parentID).inserted {
+                frontier.append(parentID)
             }
         }
 
-        for record in records where !record.isMedia && !referencedContainerIDs.contains(record.id) {
-            decisions.append(
-                PurgeDecision(
-                    recordID: record.id,
-                    reason: .orphanedContainer,
-                    reclaimedBytes: record.actualFileSize
-                )
+        return records.compactMap { record in
+            guard !record.isMedia, !referenced.contains(record.id) else { return nil }
+
+            return PurgeDecision(
+                recordID: record.id,
+                reason: .orphanedContainer,
+                reclaimedBytes: record.actualFileSize
             )
         }
+    }
 
-        return decisions
+    private static func parentLinks(of record: DownloadRecord) -> [String] {
+        var links = record.parentIDs
+        if let seriesID = record.item.seriesID {
+            links.append(seriesID)
+        }
+        if let seasonID = record.item.seasonID {
+            links.append(seasonID)
+        }
+        return links
     }
 }

@@ -142,12 +142,7 @@ extension ItemActionButtons {
             Menu {
                 ForEach(DownloadQuality.allCases) { quality in
                     Button {
-                        var options = downloadManager.defaultDownloadOptions
-                        options.quality = quality
-                        options.mediaSourceID = selectedMediaSourceID
-                        Task { @MainActor in
-                            try? await downloadManager.redownload(itemID: itemID, options: options)
-                        }
+                        redownload(itemID: itemID, quality: quality)
                     } label: {
                         if quality == currentQuality {
                             Label(quality.displayTitle, systemImage: "checkmark")
@@ -177,60 +172,14 @@ extension ItemActionButtons {
         private var downloadMenuItems: some View {
             switch effectiveState {
             case nil:
-                Section(L10n.downloadQuality) {
-                    ForEach(DownloadQuality.allCases) { quality in
-                        Button {
-                            requestDownload(quality: quality)
-                        } label: {
-                            let title: String = if quality == .original {
-                                isContainer ? L10n.downloadAll : L10n.downloadOriginal
-                            } else {
-                                quality.displayTitle
-                            }
-                            if quality == downloadManager.defaultDownloadOptions.quality {
-                                Label(title, systemImage: "checkmark")
-                            } else {
-                                Text(title)
-                            }
-                        }
-                    }
-                }
-
-                if isContainer {
-                    Divider()
-
-                    Button {
-                        isPresentingAutoRuleSheet = true
-                    } label: {
-                        Label(
-                            activeRule == nil ? L10n.autoDownload : L10n.manageAutoDownloads,
-                            systemImage: activeRule == nil ? "arrow.triangle.2.circlepath.circle" : "checkmark.circle"
-                        )
-                    }
-                }
+                idleMenuItems
 
             case .queued, .downloading, .processing:
                 if let itemID {
                     if effectiveState != .processing {
-                        Button {
-                            downloadManager.pause(itemID: itemID)
-                        } label: {
-                            Label(L10n.pause, systemImage: "pause.circle")
-                        }
+                        pauseButton(for: itemID)
                     }
-
-                    if let record, record.isMedia {
-                        pinMenuButton(for: itemID, record: record)
-                        switchQualityMenu(for: itemID, currentQuality: record.options.quality)
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        downloadManager.cancel(itemID: itemID)
-                    } label: {
-                        Label(L10n.cancel, systemImage: "xmark.circle")
-                    }
+                    activeTransferManagementItems(for: itemID)
                 }
 
             case let .waiting(reason):
@@ -242,25 +191,8 @@ extension ItemActionButtons {
                             Label(L10n.downloadNowOnCellular, systemImage: "antenna.radiowaves.left.and.right")
                         }
                     }
-
-                    Button {
-                        downloadManager.pause(itemID: itemID)
-                    } label: {
-                        Label(L10n.pause, systemImage: "pause.circle")
-                    }
-
-                    if let record, record.isMedia {
-                        pinMenuButton(for: itemID, record: record)
-                        switchQualityMenu(for: itemID, currentQuality: record.options.quality)
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        downloadManager.cancel(itemID: itemID)
-                    } label: {
-                        Label(L10n.cancel, systemImage: "xmark.circle")
-                    }
+                    pauseButton(for: itemID)
+                    activeTransferManagementItems(for: itemID)
                 }
 
             case .paused:
@@ -270,93 +202,147 @@ extension ItemActionButtons {
                     } label: {
                         Label(L10n.resume, systemImage: "play.circle")
                     }
-
-                    if let record, record.isMedia {
-                        pinMenuButton(for: itemID, record: record)
-                        switchQualityMenu(for: itemID, currentQuality: record.options.quality)
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        downloadManager.cancel(itemID: itemID)
-                    } label: {
-                        Label(L10n.cancel, systemImage: "xmark.circle")
-                    }
+                    activeTransferManagementItems(for: itemID)
                 }
 
             case .failed, .missing:
                 if let itemID {
-                    Button {
-                        downloadManager.retry(itemID: itemID)
-                    } label: {
-                        Label(L10n.retry, systemImage: "arrow.clockwise")
-                    }
-
-                    if let record, record.isMedia {
-                        switchQualityMenu(for: itemID, currentQuality: record.options.quality)
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        downloadManager.delete(itemID: itemID, excludeFromAutoRules: false)
-                    } label: {
-                        Label(L10n.deleteDownload, systemImage: "trash")
-                    }
+                    failedMenuItems(for: itemID)
                 }
 
             case .completed:
-                if let itemID, let record, record.isMedia {
-                    Button {
-                        downloadManager.setPinned(!record.isPinned, for: itemID)
-                    } label: {
-                        Label(
-                            record.isPinned ? L10n.unpinDownload : L10n.pinDownload,
-                            systemImage: record.isPinned ? "pin.slash" : "pin"
-                        )
-                    }
+                completedMenuItems
+            }
+        }
 
-                    Menu {
-                        ForEach(DownloadQuality.allCases) { quality in
-                            Button(quality.displayTitle) {
-                                var options = downloadManager.defaultDownloadOptions
-                                options.quality = quality
-                                options.mediaSourceID = selectedMediaSourceID
-                                Task { @MainActor in
-                                    try? await downloadManager.redownload(itemID: itemID, options: options)
-                                }
-                            }
+        @ContentBuilder
+        private var idleMenuItems: some View {
+            Section(L10n.downloadQuality) {
+                ForEach(DownloadQuality.allCases) { quality in
+                    Button {
+                        requestDownload(quality: quality)
+                    } label: {
+                        let title: String = if quality == .original {
+                            isContainer ? L10n.downloadAll : L10n.downloadOriginal
+                        } else {
+                            quality.displayTitle
                         }
-                    } label: {
-                        Label(L10n.redownload, systemImage: "arrow.clockwise.circle")
+                        if quality == downloadManager.defaultDownloadOptions.quality {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
                     }
                 }
+            }
 
-                if isContainer {
-                    Button {
-                        requestDownload(quality: downloadManager.defaultDownloadOptions.quality)
-                    } label: {
-                        Label(L10n.downloadAll, systemImage: "arrow.down.circle")
-                    }
-
-                    Button {
-                        isPresentingAutoRuleSheet = true
-                    } label: {
-                        Label(
-                            activeRule == nil ? L10n.autoDownload : L10n.manageAutoDownloads,
-                            systemImage: "arrow.triangle.2.circlepath.circle"
-                        )
-                    }
-                }
-
+            if isContainer {
                 Divider()
 
-                Button(role: .destructive) {
-                    isPresentingDeleteConfirmation = true
+                Button {
+                    isPresentingAutoRuleSheet = true
                 } label: {
-                    Label(L10n.deleteDownload, systemImage: "trash")
+                    Label(
+                        activeRule == nil ? L10n.autoDownload : L10n.manageAutoDownloads,
+                        systemImage: activeRule == nil ? "arrow.triangle.2.circlepath.circle" : "checkmark.circle"
+                    )
                 }
+            }
+        }
+
+        @ContentBuilder
+        private func pauseButton(for itemID: String) -> some View {
+            Button {
+                downloadManager.pause(itemID: itemID)
+            } label: {
+                Label(L10n.pause, systemImage: "pause.circle")
+            }
+        }
+
+        @ContentBuilder
+        private func activeTransferManagementItems(for itemID: String) -> some View {
+            if let record, record.isMedia {
+                pinMenuButton(for: itemID, record: record)
+                switchQualityMenu(for: itemID, currentQuality: record.options.quality)
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                downloadManager.cancel(itemID: itemID)
+            } label: {
+                Label(L10n.cancel, systemImage: "xmark.circle")
+            }
+        }
+
+        @ContentBuilder
+        private func failedMenuItems(for itemID: String) -> some View {
+            Button {
+                downloadManager.retry(itemID: itemID)
+            } label: {
+                Label(L10n.retry, systemImage: "arrow.clockwise")
+            }
+
+            if let record, record.isMedia {
+                switchQualityMenu(for: itemID, currentQuality: record.options.quality)
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                downloadManager.delete(itemID: itemID, excludeFromAutoRules: false)
+            } label: {
+                Label(L10n.deleteDownload, systemImage: "trash")
+            }
+        }
+
+        @ContentBuilder
+        private var completedMenuItems: some View {
+            if let itemID, let record, record.isMedia {
+                pinMenuButton(for: itemID, record: record)
+                Menu {
+                    ForEach(DownloadQuality.allCases) { quality in
+                        Button(quality.displayTitle) {
+                            redownload(itemID: itemID, quality: quality)
+                        }
+                    }
+                } label: {
+                    Label(L10n.redownload, systemImage: "arrow.clockwise.circle")
+                }
+            }
+
+            if isContainer {
+                Button {
+                    requestDownload(quality: downloadManager.defaultDownloadOptions.quality)
+                } label: {
+                    Label(L10n.downloadAll, systemImage: "arrow.down.circle")
+                }
+
+                Button {
+                    isPresentingAutoRuleSheet = true
+                } label: {
+                    Label(
+                        activeRule == nil ? L10n.autoDownload : L10n.manageAutoDownloads,
+                        systemImage: "arrow.triangle.2.circlepath.circle"
+                    )
+                }
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                isPresentingDeleteConfirmation = true
+            } label: {
+                Label(L10n.deleteDownload, systemImage: "trash")
+            }
+        }
+
+        private func redownload(itemID: String, quality: DownloadQuality) {
+            var options = downloadManager.defaultDownloadOptions
+            options.quality = quality
+            options.mediaSourceID = selectedMediaSourceID
+            Task { @MainActor in
+                try? await downloadManager.redownload(itemID: itemID, options: options)
             }
         }
 

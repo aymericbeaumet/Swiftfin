@@ -194,14 +194,25 @@ struct DownloadStorageView: View {
         .onAppear {
             downloadManager.refreshDiskUsage(scanFilesystem: true)
         }
-        .confirmationDialog(
+        .deleteAllDownloadsDialog(isPresented: $isPresentingDeleteAllConfirmation) {
+            downloadManager.deleteAllDownloads()
+        }
+    }
+}
+
+extension View {
+
+    @ContentBuilder
+    func deleteAllDownloadsDialog(
+        isPresented: Binding<Bool>,
+        onConfirm: @escaping () -> Void
+    ) -> some View {
+        confirmationDialog(
             L10n.deleteAllDownloads,
-            isPresented: $isPresentingDeleteAllConfirmation,
+            isPresented: isPresented,
             titleVisibility: .visible
         ) {
-            Button(L10n.deleteAllDownloads, role: .destructive) {
-                downloadManager.deleteAllDownloads()
-            }
+            Button(L10n.deleteAllDownloads, role: .destructive, action: onConfirm)
             Button(L10n.cancel, role: .cancel) {}
         } message: {
             Text(L10n.deleteAllDownloadsConfirmation)

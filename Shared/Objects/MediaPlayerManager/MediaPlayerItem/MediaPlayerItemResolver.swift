@@ -39,14 +39,13 @@ enum MediaPlayerItemResolver {
         }
 
         #if os(iOS)
-        let downloadManager = Container.shared.downloadManager()
-        if downloadManager.shouldPlayLocally(itemID: itemID),
-           let localPlayerItem = downloadManager.resolveOfflineMediaPlayerItem(
-               intent: intent,
-               profile: profile,
-               userSession: userSession
-           ) {
-            logger.info("Playing local downloaded copy for item \(itemID)")
+        if let localPlayerItem = resolveLocalDownload(
+            itemID: itemID,
+            intent: intent,
+            profile: profile,
+            userSession: userSession,
+            logger: logger
+        ) {
             return localPlayerItem
         }
         #endif
@@ -289,4 +288,26 @@ enum MediaPlayerItemResolver {
 
         throw ErrorMessage("Unsupported playback media type")
     }
+
+    #if os(iOS)
+    private static func resolveLocalDownload(
+        itemID: String,
+        intent: PlaybackIntent,
+        profile: PlaybackProfile,
+        userSession: UserSession,
+        logger: Logger
+    ) -> MediaPlayerItem? {
+        let downloadManager = Container.shared.downloadManager()
+        guard downloadManager.shouldPlayLocally(itemID: itemID),
+              let localPlayerItem = downloadManager.resolveOfflineMediaPlayerItem(
+                  intent: intent,
+                  profile: profile,
+                  userSession: userSession
+              )
+        else { return nil }
+
+        logger.info("Playing local downloaded copy for item \(itemID)")
+        return localPlayerItem
+    }
+    #endif
 }

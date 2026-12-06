@@ -163,41 +163,15 @@ extension DownloadManager {
 
     // MARK: - Local Watch Progress & Two-Way Sync Queue
 
-    func recordLocalPlaybackProgress(itemID: String, positionTicks: Int64, runtimeTicks: Int64?) {
-        guard var record = recordsByID[itemID], record.isMedia else { return }
+    @discardableResult
+    private func applyLocalPlaybackUpdate(
+        itemID: String,
+        positionTicks: Int64,
+        runtimeTicks: Int64?,
+        now: Date
+    ) -> Bool {
+        guard var record = recordsByID[itemID], record.isMedia else { return false }
 
-        let now = Date()
-        let transitionedToWatched = OfflineProgressSyncEngine.applyPlaybackPosition(
-            ticks: positionTicks,
-            runtimeTicks: runtimeTicks ?? record.item.runTimeTicks.map(Int64.init),
-            to: &record.item,
-            now: now
-        )
-
-        record.lastPlayedAt = now
-        if transitionedToWatched {
-            record.watchedAt = now
-        }
-        recordsByID[itemID] = record
-
-        if isEffectivelyOffline {
-            enqueueProgressMutation(
-                OfflineProgressMutation(
-                    userID: record.userID,
-                    itemID: itemID,
-                    kind: .playbackPosition(ticks: positionTicks, played: transitionedToWatched),
-                    timestamp: now
-                )
-            )
-        }
-
-        persistState()
-    }
-
-    func recordLocalPlaybackStopped(itemID: String, positionTicks: Int64, runtimeTicks: Int64?) {
-        guard var record = recordsByID[itemID], record.isMedia else { return }
-
-        let now = Date()
         let isCompleted = OfflineProgressSyncEngine.applyPlaybackPosition(
             ticks: positionTicks,
             runtimeTicks: runtimeTicks ?? record.item.runTimeTicks.map(Int64.init),
@@ -223,8 +197,16 @@ extension DownloadManager {
         }
 
         persistState()
+        return isCompleted
+    }
 
-        if isCompleted {
+    func recordLocalPlaybackProgress(itemID: String, positionTicks: Int64, runtimeTicks: Int64?) {
+        applyLocalPlaybackUpdate(itemID: itemID, positionTicks: positionTicks, runtimeTicks: runtimeTicks, now: Date())
+    }
+
+    func recordLocalPlaybackStopped(itemID: String, positionTicks: Int64, runtimeTicks: Int64?) {
+        let now = Date()
+        if applyLocalPlaybackUpdate(itemID: itemID, positionTicks: positionTicks, runtimeTicks: runtimeTicks, now: now) {
             runRetentionPurge(now: now)
         }
     }

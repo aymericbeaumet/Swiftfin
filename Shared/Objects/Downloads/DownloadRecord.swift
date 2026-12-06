@@ -288,40 +288,7 @@ enum DownloadDeduplicator {
         _ items: [BaseItemDto],
         existingRecords: [String: DownloadRecord] = [:]
     ) -> [Group] {
-        var groups: [[BaseItemDto]] = []
-        var keyToGroupIndex: [String: Int] = [:]
-
-        for item in items {
-            let keys = allKeys(for: item)
-            let matchedIndices = Set(keys.compactMap { keyToGroupIndex[$0] }).sorted()
-
-            if let primaryIndex = matchedIndices.first {
-                groups[primaryIndex].append(item)
-                for extraIndex in matchedIndices.dropFirst().reversed() {
-                    let moved = groups[extraIndex]
-                    groups[extraIndex] = []
-                    groups[primaryIndex].append(contentsOf: moved)
-                    for movedItem in moved {
-                        for key in allKeys(for: movedItem) {
-                            keyToGroupIndex[key] = primaryIndex
-                        }
-                    }
-                }
-                for key in keys {
-                    keyToGroupIndex[key] = primaryIndex
-                }
-            } else {
-                let newIndex = groups.count
-                groups.append([item])
-                for key in keys {
-                    keyToGroupIndex[key] = newIndex
-                }
-            }
-        }
-
-        return groups.compactMap { members in
-            guard !members.isEmpty else { return nil }
-
+        groupByKeys(items, keysFor: { allKeys(for: $0) }).map { members in
             let memberIDs = Set(members.compactMap(\.id).filter { !$0.isEmpty })
             let primary = members.max { lhs, rhs in
                 isLowerPriorityItem(lhs, than: rhs, existingRecords: existingRecords)
@@ -332,47 +299,53 @@ enum DownloadDeduplicator {
 
     /// Returns duplicate media record IDs to drop when cleaning up previously persisted state.
     static func duplicateRecordIDs(in recordsByID: [String: DownloadRecord]) -> [String] {
-        let media = recordsByID.values.filter(\.isMedia)
-        var groups: [[DownloadRecord]] = []
-        var keyToGroupIndex: [String: Int] = [:]
-
-        for record in media {
-            let keys = allKeys(for: record)
-            let matchedIndices = Set(keys.compactMap { keyToGroupIndex[$0] }).sorted()
-
-            if let primaryIndex = matchedIndices.first {
-                groups[primaryIndex].append(record)
-                for extraIndex in matchedIndices.dropFirst().reversed() {
-                    let moved = groups[extraIndex]
-                    groups[extraIndex] = []
-                    groups[primaryIndex].append(contentsOf: moved)
-                    for movedRecord in moved {
-                        for key in allKeys(for: movedRecord) {
-                            keyToGroupIndex[key] = primaryIndex
-                        }
-                    }
-                }
-                for key in keys {
-                    keyToGroupIndex[key] = primaryIndex
-                }
-            } else {
-                let newIndex = groups.count
-                groups.append([record])
-                for key in keys {
-                    keyToGroupIndex[key] = newIndex
-                }
-            }
-        }
-
+        let groups = groupByKeys(recordsByID.values.filter(\.isMedia), keysFor: allKeys(for:))
         var redundantIDs: [String] = []
         for members in groups where members.count > 1 {
             guard let keeper = members.max(by: isLowerPriorityRecord) else { continue }
 
-            for record in members where record.id != keeper.id {
-                redundantIDs.append(record.id)
-            }
+            redundantIDs.append(contentsOf: members.filter { $0.id != keeper.id }.map(\.id))
         }
         return redundantIDs
+    }
+
+    private static func groupByKeys<Element>(
+        _ elements: [Element],
+        keysFor: (Element) -> Set<String>
+    ) -> [[Element]] {
+        var groups: [[Element]] = []
+        var keyToGroupIndex: [String: Int] = [:]
+
+        for element in elements {
+            let keys = keysFor(element)
+            let matchedIndices = Set(keys.compactMap { keyToGroupIndex[$0] }).sorted()
+
+            guard let primaryIndex = matchedIndices.first else {
+                let newIndex = groups.count
+                groups.append([element])
+                for key in keys {
+                    keyToGroupIndex[key] = newIndex
+                }
+                continue
+            }
+
+            groups[primaryIndex].append(element)
+            for extraIndex in matchedIndices.dropFirst().reversed() {
+                let moved = groups[extraIndex]
+                groups[extraIndex] = []
+                groups[primaryIndex].append(contentsOf: moved)
+                for movedElement in moved {
+                    for key in keysFor(movedElement) {
+                        keyToGroupIndex[key] = primaryIndex
+                    }
+                }
+            }
+            for key in keys {
+                keyToGroupIndex[key] = primaryIndex
+            }
+        }
+
+        return groups.filter { !$0.isEmpty }
     }
 
     private static func selectedMediaSource(for item: BaseItemDto, mediaSourceID: String?) -> MediaSourceInfo? {

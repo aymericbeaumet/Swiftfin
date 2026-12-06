@@ -38,96 +38,81 @@ extension [BaseItemDto] {
 
     /// Pure local filtering and sorting mirroring Jellyfin's server-side `ItemFilterCollection`.
     func locallyFiltered(using filters: ItemFilterCollection) -> [BaseItemDto] {
-        var items = self
+        let allowedTypes = Set(filters.itemTypes)
+        let loweredQuery = filters.query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let genres = Set(filters.genres.map { $0.value.lowercased() })
+        let ratings = Set(filters.officialRatings.map { $0.value.lowercased() })
+        let tags = Set(filters.tags.map { $0.value.lowercased() })
+        let years = Set(filters.years.compactMap { Int($0.value) })
+        let letters = Set(filters.letter.map(\.value))
 
-        if !filters.itemTypes.isEmpty {
-            let allowed = Set(filters.itemTypes)
-            items = items.filter { item in
-                guard let type = item.type else { return false }
+        return filter { item in
+            Self.matches(item, allowedTypes: allowedTypes, query: loweredQuery) &&
+                Self.matchesMetadata(item, genres: genres, ratings: ratings, tags: tags, years: years) &&
+                Self.matchesLetter(item, letters: letters) &&
+                Self.matchesTraits(item, traits: filters.traits)
+        }
+        .locallySorted(by: filters.sortBy.first, order: filters.sortOrder.first)
+    }
 
-                return allowed.contains(type)
-            }
+    private static func matches(
+        _ item: BaseItemDto,
+        allowedTypes: Set<BaseItemKind>,
+        query: String
+    ) -> Bool {
+        if !allowedTypes.isEmpty, item.type.map({ allowedTypes.contains($0) }) != true {
+            return false
+        }
+        guard !query.isEmpty else { return true }
+
+        let haystacks = [item.name, item.originalTitle, item.seriesName, item.seasonName, item.overview]
+        return haystacks.contains { $0?.lowercased().contains(query) == true }
+    }
+
+    private static func matchesMetadata(
+        _ item: BaseItemDto,
+        genres: Set<String>,
+        ratings: Set<String>,
+        tags: Set<String>,
+        years: Set<Int>
+    ) -> Bool {
+        if !genres.isEmpty, genres.isDisjoint(with: (item.genres ?? []).map { $0.lowercased() }) {
+            return false
+        }
+        if !ratings.isEmpty, item.officialRating.map({ ratings.contains($0.lowercased()) }) != true {
+            return false
+        }
+        if !tags.isEmpty, tags.isDisjoint(with: (item.tags ?? []).map { $0.lowercased() }) {
+            return false
+        }
+        if !years.isEmpty, item.productionYear.map({ years.contains($0) }) != true {
+            return false
+        }
+        return true
+    }
+
+    private static func matchesLetter(_ item: BaseItemDto, letters: Set<String>) -> Bool {
+        guard !letters.isEmpty else { return true }
+        guard let first = (item.sortName ?? item.name)?.trimmingCharacters(in: .whitespaces).first else {
+            return false
         }
 
-        if let query = filters.query?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
-            let lowered = query.lowercased()
-            items = items.filter { item in
-                let haystacks = [
-                    item.name,
-                    item.originalTitle,
-                    item.seriesName,
-                    item.seasonName,
-                    item.overview,
-                ].compactMap { $0?.lowercased() }
-                return haystacks.contains { $0.contains(lowered) }
+        return letters.contains(String(first).uppercased()) || (letters.contains("#") && !first.isLetter)
+    }
+
+    private static func matchesTraits(_ item: BaseItemDto, traits: [ItemTrait]) -> Bool {
+        traits.allSatisfy { trait in
+            switch trait {
+            case .isPlayed:
+                item.userData?.isPlayed == true
+            case .isUnplayed:
+                item.userData?.isPlayed != true
+            case .isFavorite:
+                item.userData?.isFavorite == true
+            default:
+                true
             }
         }
-
-        if !filters.genres.isEmpty {
-            let genreNames = Set(filters.genres.map { $0.value.lowercased() })
-            items = items.filter { item in
-                let itemGenres = (item.genres ?? []).map { $0.lowercased() }
-                return !genreNames.isDisjoint(with: itemGenres)
-            }
-        }
-
-        if !filters.officialRatings.isEmpty {
-            let ratings = Set(filters.officialRatings.map { $0.value.lowercased() })
-            items = items.filter { item in
-                guard let rating = item.officialRating?.lowercased() else { return false }
-
-                return ratings.contains(rating)
-            }
-        }
-
-        if !filters.tags.isEmpty {
-            let tags = Set(filters.tags.map { $0.value.lowercased() })
-            items = items.filter { item in
-                let itemTags = (item.tags ?? []).map { $0.lowercased() }
-                return !tags.isDisjoint(with: itemTags)
-            }
-        }
-
-        if !filters.years.isEmpty {
-            let years = Set(filters.years.compactMap { Int($0.value) })
-            items = items.filter { item in
-                guard let year = item.productionYear else { return false }
-
-                return years.contains(year)
-            }
-        }
-
-        if !filters.letter.isEmpty {
-            let letters = Set(filters.letter.map(\.value))
-            items = items.filter { item in
-                guard let first = (item.sortName ?? item.name)?.trimmingCharacters(in: .whitespaces).first else {
-                    return false
-                }
-
-                let upper = String(first).uppercased()
-                if letters.contains(upper) {
-                    return true
-                }
-                return letters.contains("#") && !first.isLetter
-            }
-        }
-
-        if !filters.traits.isEmpty {
-            for trait in filters.traits {
-                switch trait {
-                case .isPlayed:
-                    items = items.filter { $0.userData?.isPlayed == true }
-                case .isUnplayed:
-                    items = items.filter { $0.userData?.isPlayed != true }
-                case .isFavorite:
-                    items = items.filter { $0.userData?.isFavorite == true }
-                default:
-                    break
-                }
-            }
-        }
-
-        return items.locallySorted(by: filters.sortBy.first, order: filters.sortOrder.first)
     }
 
     private func locallySorted(by sortBy: ItemSortBy?, order: ItemSortOrder?) -> [BaseItemDto] {
