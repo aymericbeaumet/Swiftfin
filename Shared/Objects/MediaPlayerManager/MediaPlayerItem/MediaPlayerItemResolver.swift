@@ -6,6 +6,7 @@
 // Copyright (c) 2026 Jellyfin & Jellyfin Contributors
 //
 
+import FactoryKit
 import Foundation
 import JellyfinAPI
 import Logging
@@ -36,6 +37,18 @@ enum MediaPlayerItemResolver {
             logger.critical("No item ID!")
             throw ErrorMessage(L10n.unknownError)
         }
+
+        #if os(iOS)
+        if let localPlayerItem = resolveLocalDownload(
+            itemID: itemID,
+            intent: intent,
+            profile: profile,
+            userSession: userSession,
+            logger: logger
+        ) {
+            return localPlayerItem
+        }
+        #endif
 
         let storedItem = try await userSession.getFullItem(initialItem)
         guard var item = storedItem.value, intent.entry.value != nil else { throw ItemStore.StoreError.itemUnavailable }
@@ -275,4 +288,26 @@ enum MediaPlayerItemResolver {
 
         throw ErrorMessage("Unsupported playback media type")
     }
+
+    #if os(iOS)
+    private static func resolveLocalDownload(
+        itemID: String,
+        intent: PlaybackIntent,
+        profile: PlaybackProfile,
+        userSession: UserSession,
+        logger: Logger
+    ) -> MediaPlayerItem? {
+        let downloadManager = Container.shared.downloadManager()
+        guard downloadManager.shouldPlayLocally(itemID: itemID),
+              let localPlayerItem = downloadManager.resolveOfflineMediaPlayerItem(
+                  intent: intent,
+                  profile: profile,
+                  userSession: userSession
+              )
+        else { return nil }
+
+        logger.info("Playing local downloaded copy for item \(itemID)")
+        return localPlayerItem
+    }
+    #endif
 }
